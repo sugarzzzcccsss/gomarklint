@@ -169,7 +169,7 @@ func ExtractExternalLinksWithLineNumbers(ctx *preprocess.Context, offset int) []
 	return results
 }
 
-func CheckExternalLinks(path string, ctx *preprocess.Context, offset int, skipPatterns []*regexp.Regexp, timeoutSeconds int, retryDelayMs int, maxConcurrency int, maxRetries int, allowedStatuses []int, urlCache *sync.Map, perHostConcurrency int, perHostIntervalMs int) ([]LintError, int) {
+func CheckExternalLinks(path string, ctx *preprocess.Context, offset int, skipPatterns []*regexp.Regexp, timeoutSeconds int, retryDelayMs int, maxConcurrency int, maxRetries int, allowedStatuses []int, urlCache *sync.Map, perHostConcurrency int, perHostIntervalMs int, client *http.Client) ([]LintError, int) {
 	links := ExtractExternalLinksWithLineNumbers(ctx, offset)
 
 	urlToLines := make(map[string][]int)
@@ -186,8 +186,10 @@ func CheckExternalLinks(path string, ctx *preprocess.Context, offset int, skipPa
 
 	sem := make(chan struct{}, maxConcurrency)
 
-	client := &http.Client{
-		Timeout: time.Duration(timeoutSeconds) * time.Second,
+	if client == nil {
+		client = &http.Client{
+			Timeout: time.Duration(timeoutSeconds) * time.Second,
+		}
 	}
 
 	hostReg := newHostLimiterRegistry(perHostConcurrency, perHostIntervalMs)

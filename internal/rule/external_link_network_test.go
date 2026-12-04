@@ -1,7 +1,6 @@
 package rule_test
 
 import (
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -26,37 +25,38 @@ import (
 func TestCheckExternalLinks_NoRequestsForBlockedContexts(t *testing.T) {
 	var mu sync.Mutex
 	requested := make(map[string]int)
+	var gotHost string
 
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
+		gotHost = r.Host
 		requested[r.URL.Path]++
 		mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 	}))
-	defer ts.Close()
 
 	// One URL per blocked context plus a control link outside every context.
 	// The blocked contexts are separated by blank lines so the scanner classifies
 	// them as their own blocks (indented code, HTML block, HTML comment).
-	markdown := fmt.Sprintf(`[control](%[1]s/control)
+	markdown := `[control](https://example.com/control)
 
-`+"`[inline](%[1]s/inline-code)`"+` after an inline code span
+` + "`[inline](https://example.com/inline-code)`" + ` after an inline code span
 
-    [indented](%[1]s/indented)
+    [indented](https://example.com/indented)
 
 <div>
-[html-block](%[1]s/html-block)
+[html-block](https://example.com/html-block)
 </div>
 
-<!-- [html-comment](%[1]s/html-comment) -->
-`, ts.URL)
+<!-- [html-comment](https://example.com/html-comment) -->
+`
 
 	lines, offset := toLines(markdown)
 	results, checked := rule.CheckExternalLinks(
 		"mock.md", preprocess.Scan(lines), offset,
 		[]*regexp.Regexp{}, 10, 10,
 		rule.DefaultMaxConcurrency, rule.DefaultMaxRetries,
-		nil, &sync.Map{}, 0, 0,
+		nil, &sync.Map{}, 0, 0, ts.Client(),
 	)
 
 	// Only the control URL is a real link, and it returns 200, so no errors.
@@ -70,6 +70,10 @@ func TestCheckExternalLinks_NoRequestsForBlockedContexts(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
+
+	if gotHost != "example.com" {
+		t.Errorf("expected Host %q, got %q", "example.com", gotHost)
+	}
 
 	if _, ok := requested["/control"]; !ok {
 		t.Errorf("expected the control link to be fetched, but it was not; requested paths: %v", keys(requested))

@@ -16,8 +16,9 @@ import (
 	"github.com/shinagawa-web/gomarklint/v3/internal/rule"
 )
 
-func setupTestServer() *httptest.Server {
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func setupTestServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	return httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/ok":
 			w.WriteHeader(http.StatusOK)
@@ -35,23 +36,22 @@ func toLines(markdown string) ([]string, int) {
 }
 
 func TestCheckExternalLinks_BasicSuccessFailure(t *testing.T) {
-	ts := setupTestServer()
-	defer ts.Close()
+	ts := setupTestServer(t)
 
-	markdown := fmt.Sprintf(`[ok](%s/ok)
-[fail](%s/fail)
-`, ts.URL, ts.URL)
+	markdown := `[ok](https://example.com/ok)
+[fail](https://example.com/fail)
+`
 
 	file := "mock.md"
 	lines, offset := toLines(markdown)
-	results, _ := rule.CheckExternalLinks(file, preprocess.Scan(lines), offset, []*regexp.Regexp{}, 10, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0)
+	results, _ := rule.CheckExternalLinks(file, preprocess.Scan(lines), offset, []*regexp.Regexp{}, 10, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0, ts.Client())
 
 	if len(results) != 1 {
 		t.Fatalf("expected 1 error, got %d", len(results))
 	}
 
 	got := results[0]
-	if !strings.Contains(got.Message, "/fail") {
+	if !strings.Contains(got.Message, "https://example.com/fail") {
 		t.Errorf("unexpected error message: %s", got.Message)
 	}
 	if got.Line != 2 {
@@ -63,35 +63,48 @@ func TestCheckExternalLinks_BasicSuccessFailure(t *testing.T) {
 }
 
 func TestCheckExternalLinks_SkipPattern(t *testing.T) {
+	var mu sync.Mutex
+	var requestedHosts []string
+	ts := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requestedHosts = append(requestedHosts, r.Host)
+		mu.Unlock()
+		w.WriteHeader(http.StatusNotFound)
+	}))
+
 	markdown := `
 [skip this](http://localhost/skip)
-[check this](https://httpstat.us/404)
+[check this](https://example.com/404)
 `
 	skip := []*regexp.Regexp{
 		regexp.MustCompile(`localhost`),
 	}
 
 	lines, offset := toLines(markdown)
-	results, _ := rule.CheckExternalLinks("mock.md", preprocess.Scan(lines), offset, skip, 2, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0)
+	results, _ := rule.CheckExternalLinks("mock.md", preprocess.Scan(lines), offset, skip, 2, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0, ts.Client())
 
 	if len(results) != 1 {
 		t.Fatalf("expected 1 error (only non-localhost link should be checked), got %d", len(results))
 	}
-	if !strings.Contains(results[0].Message, "httpstat.us") {
-		t.Errorf("expected error for httpstat.us link, got: %v", results[0])
+	if !strings.Contains(results[0].Message, "example.com") {
+		t.Errorf("expected error for example.com link, got: %v", results[0])
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(requestedHosts) != 1 || requestedHosts[0] != "example.com" {
+		t.Errorf("expected only example.com to be requested, got %v", requestedHosts)
 	}
 }
 
 func TestCheckExternalLinks_IgnoreCodeBlocks(t *testing.T) {
-	ts := setupTestServer()
-	defer ts.Close()
+	ts := setupTestServer(t)
 
-	markdown := fmt.Sprintf("```\n[code link](%s/in-code)\n```\n[real link](%s/fail)\n", ts.URL, ts.URL)
+	markdown := "```\n[code link](https://example.com/in-code)\n```\n[real link](https://example.com/fail)\n"
 
 	skip := []*regexp.Regexp{}
 
 	lines, offset := toLines(markdown)
-	results, _ := rule.CheckExternalLinks("mock.md", preprocess.Scan(lines), offset, skip, 10, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0)
+	results, _ := rule.CheckExternalLinks("mock.md", preprocess.Scan(lines), offset, skip, 10, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0, ts.Client())
 	if len(results) != 1 {
 		t.Fatalf("expected 1 error (code block link should be ignored), got %d", len(results))
 	}
@@ -104,24 +117,23 @@ func TestCheckExternalLinks_IgnoreCodeBlocks(t *testing.T) {
 }
 
 func TestCheckExternalLinks_ParallelCheck(t *testing.T) {
-	ts := setupTestServer()
-	defer ts.Close()
+	ts := setupTestServer(t)
 
 	// Create markdown with multiple failing links with different URLs
 	// to avoid deduplication in parser
-	markdown := fmt.Sprintf(`Line 1 [link1](%s/fail1)
+	markdown := `Line 1 [link1](https://example.com/fail1)
 Line 2 OK text
-Line 3 [link3](%s/fail3)
+Line 3 [link3](https://example.com/fail3)
 Line 4 OK text
-Line 5 [link5](%s/fail5)
-Line 6 [link6](%s/fail6)
+Line 5 [link5](https://example.com/fail5)
+Line 6 [link6](https://example.com/fail6)
 Line 7 OK text
-Line 8 [link8](%s/fail8)
-`, ts.URL, ts.URL, ts.URL, ts.URL, ts.URL)
+Line 8 [link8](https://example.com/fail8)
+`
 
 	skip := []*regexp.Regexp{}
 	lines, offset := toLines(markdown)
-	results, _ := rule.CheckExternalLinks("mock.md", preprocess.Scan(lines), offset, skip, 10, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0)
+	results, _ := rule.CheckExternalLinks("mock.md", preprocess.Scan(lines), offset, skip, 10, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0, ts.Client())
 
 	if len(results) != 5 {
 		t.Fatalf("expected 5 errors, got %d", len(results))
@@ -142,20 +154,19 @@ Line 8 [link8](%s/fail8)
 
 func TestCheckExternalLinks_Deduplication(t *testing.T) {
 	requestCount := 0
-	customTs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	customTs := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestCount++
 		w.WriteHeader(http.StatusNotFound)
 	}))
-	defer customTs.Close()
 
 	urlCache := &sync.Map{}
-	markdown := fmt.Sprintf("[link](%s/fail)", customTs.URL)
+	markdown := "[link](https://example.com/fail)"
 	lines, offset := toLines(markdown)
 
 	// First call - should trigger HTTP request
-	_, _ = rule.CheckExternalLinks("file1.md", preprocess.Scan(lines), offset, []*regexp.Regexp{}, 10, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, urlCache, 0, 0)
+	_, _ = rule.CheckExternalLinks("file1.md", preprocess.Scan(lines), offset, []*regexp.Regexp{}, 10, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, urlCache, 0, 0, customTs.Client())
 	// Second call - should use cache
-	_, _ = rule.CheckExternalLinks("file2.md", preprocess.Scan(lines), offset, []*regexp.Regexp{}, 10, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, urlCache, 0, 0)
+	_, _ = rule.CheckExternalLinks("file2.md", preprocess.Scan(lines), offset, []*regexp.Regexp{}, 10, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, urlCache, 0, 0, customTs.Client())
 
 	if requestCount != 1 {
 		t.Errorf("expected only 1 HTTP request due to caching, but got %d", requestCount)
@@ -163,13 +174,12 @@ func TestCheckExternalLinks_Deduplication(t *testing.T) {
 }
 
 func TestCheckExternalLinks_MultipleOccurrences(t *testing.T) {
-	ts := setupTestServer()
-	defer ts.Close()
+	ts := setupTestServer(t)
 
-	markdown := fmt.Sprintf("[fail](%s/fail)\n[fail again](%s/fail)", ts.URL, ts.URL)
+	markdown := "[fail](https://example.com/fail)\n[fail again](https://example.com/fail)"
 
 	lines, offset := toLines(markdown)
-	results, _ := rule.CheckExternalLinks("mock.md", preprocess.Scan(lines), offset, []*regexp.Regexp{}, 10, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0)
+	results, _ := rule.CheckExternalLinks("mock.md", preprocess.Scan(lines), offset, []*regexp.Regexp{}, 10, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0, ts.Client())
 
 	// Should report errors for each occurrence
 	if len(results) != 2 {
@@ -189,15 +199,14 @@ func TestCheckExternalLinks_MultipleOccurrences(t *testing.T) {
 }
 
 func TestCheckExternalLinks_AllLinksSucceed(t *testing.T) {
-	ts := setupTestServer()
-	defer ts.Close()
+	ts := setupTestServer(t)
 
-	markdown := fmt.Sprintf(`[link1](%s/ok)
-[link2](%s/ok)
-[link3](%s/ok)`, ts.URL, ts.URL, ts.URL)
+	markdown := `[link1](https://example.com/ok)
+[link2](https://example.com/ok)
+[link3](https://example.com/ok)`
 
 	lines, offset := toLines(markdown)
-	results, _ := rule.CheckExternalLinks("mock.md", preprocess.Scan(lines), offset, []*regexp.Regexp{}, 10, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0)
+	results, _ := rule.CheckExternalLinks("mock.md", preprocess.Scan(lines), offset, []*regexp.Regexp{}, 10, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0, ts.Client())
 
 	if len(results) != 0 {
 		t.Errorf("expected 0 errors for all successful links, got %d", len(results))
@@ -205,7 +214,7 @@ func TestCheckExternalLinks_AllLinksSucceed(t *testing.T) {
 }
 
 func TestCheckExternalLinks_HTTPStatusBoundary(t *testing.T) {
-	boundaryTs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	boundaryTs := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/399":
 			w.WriteHeader(399)
@@ -213,13 +222,12 @@ func TestCheckExternalLinks_HTTPStatusBoundary(t *testing.T) {
 			w.WriteHeader(400)
 		}
 	}))
-	defer boundaryTs.Close()
 
-	markdown := fmt.Sprintf("[success](%s/399)\n[fail](%s/400)", boundaryTs.URL, boundaryTs.URL)
+	markdown := "[success](https://example.com/399)\n[fail](https://example.com/400)"
 	fileName := "boundary.md"
 
 	lines, offset := toLines(markdown)
-	results, _ := rule.CheckExternalLinks(fileName, preprocess.Scan(lines), offset, []*regexp.Regexp{}, 10, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0)
+	results, _ := rule.CheckExternalLinks(fileName, preprocess.Scan(lines), offset, []*regexp.Regexp{}, 10, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0, boundaryTs.Client())
 
 	if len(results) != 1 {
 		t.Fatalf("expected 1 error (only 400), got %d", len(results))
@@ -232,17 +240,26 @@ func TestCheckExternalLinks_HTTPStatusBoundary(t *testing.T) {
 	if got.File != fileName {
 		t.Errorf("expected file %q, got %q", fileName, got.File)
 	}
-	if !strings.Contains(got.Message, boundaryTs.URL+"/400") {
-		t.Errorf("message %q does not contain URL %q", got.Message, boundaryTs.URL+"/400")
+	if !strings.Contains(got.Message, "https://example.com/400") {
+		t.Errorf("message %q does not contain URL %q", got.Message, "https://example.com/400")
 	}
 }
 
 func TestCheckExternalLinks_MultipleSkipPatterns(t *testing.T) {
+	var mu sync.Mutex
+	var requestedHosts []string
+	ts := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requestedHosts = append(requestedHosts, r.Host)
+		mu.Unlock()
+		w.WriteHeader(http.StatusNotFound)
+	}))
+
 	markdown := `
 [localhost](http://localhost/skip)
 [example](http://example.com/skip)
 [test](http://test.internal/skip)
-[check](https://httpstat.us/404)
+[check](https://check.test/404)
 `
 	fileName := "skip.md"
 	skip := []*regexp.Regexp{
@@ -252,21 +269,26 @@ func TestCheckExternalLinks_MultipleSkipPatterns(t *testing.T) {
 	}
 
 	lines, offset := toLines(markdown)
-	results, _ := rule.CheckExternalLinks(fileName, preprocess.Scan(lines), offset, skip, 2, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0)
+	results, _ := rule.CheckExternalLinks(fileName, preprocess.Scan(lines), offset, skip, 2, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0, ts.Client())
 
 	if len(results) != 1 {
-		t.Fatalf("expected 1 error (only httpstat.us), got %d", len(results))
+		t.Fatalf("expected 1 error (only check.test), got %d", len(results))
 	}
 
 	got := results[0]
 	if got.Line != 5 {
-		t.Errorf("expected error at line 5 (httpstat.us), got line %d", got.Line)
+		t.Errorf("expected error at line 5 (check.test), got line %d", got.Line)
 	}
 	if got.File != fileName {
 		t.Errorf("expected file %q, got %q", fileName, got.File)
 	}
-	if !strings.Contains(got.Message, "httpstat.us") {
-		t.Errorf("message %q does not contain 'httpstat.us'", got.Message)
+	if !strings.Contains(got.Message, "check.test") {
+		t.Errorf("message %q does not contain 'check.test'", got.Message)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(requestedHosts) != 1 || requestedHosts[0] != "check.test" {
+		t.Errorf("expected only check.test to be requested, got %v", requestedHosts)
 	}
 }
 
@@ -277,7 +299,7 @@ func TestCheckExternalLinks_NetworkError(t *testing.T) {
 	unreachableURL := "http://invalid.test.localhost.invalid:9999/path"
 
 	lines, offset := toLines(markdown)
-	results, _ := rule.CheckExternalLinks(fileName, preprocess.Scan(lines), offset, []*regexp.Regexp{}, 1, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0)
+	results, _ := rule.CheckExternalLinks(fileName, preprocess.Scan(lines), offset, []*regexp.Regexp{}, 1, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0, nil)
 
 	if len(results) != 1 {
 		t.Fatalf("expected 1 error for network failure, got %d", len(results))
@@ -296,7 +318,7 @@ func TestCheckExternalLinks_NetworkError(t *testing.T) {
 }
 
 func TestCheckExternalLinks_DifferentHTTPStatusCodes(t *testing.T) {
-	statusTs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	statusTs := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/404":
 			w.WriteHeader(404)
@@ -306,12 +328,11 @@ func TestCheckExternalLinks_DifferentHTTPStatusCodes(t *testing.T) {
 			w.WriteHeader(503)
 		}
 	}))
-	defer statusTs.Close()
 
-	markdown := fmt.Sprintf("[not-found](%s/404)\n[server-error](%s/500)\n[unavailable](%s/503)", statusTs.URL, statusTs.URL, statusTs.URL)
+	markdown := "[not-found](https://example.com/404)\n[server-error](https://example.com/500)\n[unavailable](https://example.com/503)"
 	fileName := "test.md"
 	lines, offset := toLines(markdown)
-	results, _ := rule.CheckExternalLinks(fileName, preprocess.Scan(lines), offset, []*regexp.Regexp{}, 10, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0)
+	results, _ := rule.CheckExternalLinks(fileName, preprocess.Scan(lines), offset, []*regexp.Regexp{}, 10, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0, statusTs.Client())
 
 	if len(results) != 3 {
 		t.Fatalf("expected 3 errors, got %d", len(results))
@@ -325,9 +346,9 @@ func TestCheckExternalLinks_DifferentHTTPStatusCodes(t *testing.T) {
 		line int
 		url  string
 	}{
-		{1, statusTs.URL + "/404"},
-		{2, statusTs.URL + "/500"},
-		{3, statusTs.URL + "/503"},
+		{1, "https://example.com/404"},
+		{2, "https://example.com/500"},
+		{3, "https://example.com/503"},
 	}
 
 	for i, exp := range expected {
@@ -343,7 +364,7 @@ func TestCheckExternalLinks_DifferentHTTPStatusCodes(t *testing.T) {
 
 func TestCheckExternalLinks_RetrySuccess(t *testing.T) {
 	requestCount := 0
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestCount++
 		if requestCount == 1 {
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -351,12 +372,11 @@ func TestCheckExternalLinks_RetrySuccess(t *testing.T) {
 		}
 		w.WriteHeader(http.StatusOK)
 	}))
-	defer ts.Close()
 
-	markdown := fmt.Sprintf("[retry-link](%s/retry)", ts.URL)
+	markdown := "[retry-link](https://example.com/retry)"
 
 	lines, offset := toLines(markdown)
-	results, _ := rule.CheckExternalLinks("retry.md", preprocess.Scan(lines), offset, []*regexp.Regexp{}, 10, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0)
+	results, _ := rule.CheckExternalLinks("retry.md", preprocess.Scan(lines), offset, []*regexp.Regexp{}, 10, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0, ts.Client())
 
 	if len(results) != 0 {
 		t.Errorf("expected 0 errors due to successful retry, but got %d", len(results))
@@ -369,16 +389,15 @@ func TestCheckExternalLinks_RetrySuccess(t *testing.T) {
 
 func TestCheckExternalLinks_NoRetryFor404(t *testing.T) {
 	requestCount := 0
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestCount++
 		w.WriteHeader(http.StatusNotFound)
 	}))
-	defer ts.Close()
 
-	markdown := fmt.Sprintf("[not-found](%s/404)", ts.URL)
+	markdown := "[not-found](https://example.com/404)"
 
 	lines, offset := toLines(markdown)
-	_, _ = rule.CheckExternalLinks("404.md", preprocess.Scan(lines), offset, []*regexp.Regexp{}, 10, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0)
+	_, _ = rule.CheckExternalLinks("404.md", preprocess.Scan(lines), offset, []*regexp.Regexp{}, 10, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0, ts.Client())
 
 	// For 404, there should be no retry; it should give up after a single request
 	if requestCount != 1 {
@@ -387,19 +406,18 @@ func TestCheckExternalLinks_NoRetryFor404(t *testing.T) {
 }
 
 func TestCheckExternalLinks_ConcurrencyLimit(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
-	defer ts.Close()
 
 	var links []string
 	for i := range 100 {
-		links = append(links, fmt.Sprintf("[L%d](%s/%d)", i, ts.URL, i))
+		links = append(links, fmt.Sprintf("[L%d](https://example.com/%d)", i, i))
 	}
 	markdown := strings.Join(links, "\n")
 
 	lines, offset := toLines(markdown)
-	results, _ := rule.CheckExternalLinks("heavy.md", preprocess.Scan(lines), offset, []*regexp.Regexp{}, 5, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0)
+	results, _ := rule.CheckExternalLinks("heavy.md", preprocess.Scan(lines), offset, []*regexp.Regexp{}, 5, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0, ts.Client())
 
 	if len(results) != 0 {
 		t.Errorf("expected 0 errors, got %d", len(results))
@@ -414,14 +432,14 @@ func TestCheckExternalLinks_CacheErrorState(t *testing.T) {
 
 	// First call - should trigger network error
 	lines, offset := toLines(markdown)
-	results1, _ := rule.CheckExternalLinks(fileName, preprocess.Scan(lines), offset, []*regexp.Regexp{}, 1, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, urlCache, 0, 0)
+	results1, _ := rule.CheckExternalLinks(fileName, preprocess.Scan(lines), offset, []*regexp.Regexp{}, 1, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, urlCache, 0, 0, nil)
 
 	if len(results1) != 1 {
 		t.Fatalf("first call: expected 1 error for network failure, got %d", len(results1))
 	}
 
 	// Second call with same cache - should use cached error and report the same error
-	results2, _ := rule.CheckExternalLinks(fileName, preprocess.Scan(lines), offset, []*regexp.Regexp{}, 1, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, urlCache, 0, 0)
+	results2, _ := rule.CheckExternalLinks(fileName, preprocess.Scan(lines), offset, []*regexp.Regexp{}, 1, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, urlCache, 0, 0, nil)
 
 	if len(results2) != 1 {
 		t.Fatalf("second call: expected 1 error from cache, got %d", len(results2))
@@ -435,20 +453,19 @@ func TestCheckExternalLinks_CacheErrorState(t *testing.T) {
 
 func TestCheckExternalLinks_CacheInvalidType(t *testing.T) {
 	// Test that when cache contains an unexpected type, it re-checks the URL
-	ts := setupTestServer()
-	defer ts.Close()
+	ts := setupTestServer(t)
 
-	markdown := fmt.Sprintf("[link](%s/fail)", ts.URL)
+	markdown := "[link](https://example.com/fail)"
 	fileName := "invalid-cache.md"
 	urlCache := &sync.Map{}
 
 	// Pre-populate cache with invalid type (string instead of cacheResult)
-	testURL := ts.URL + "/fail"
+	testURL := "https://example.com/fail"
 	urlCache.Store(testURL, "invalid type")
 
 	// Call CheckExternalLinks - should detect invalid cache type and re-check
 	lines, offset := toLines(markdown)
-	results, _ := rule.CheckExternalLinks(fileName, preprocess.Scan(lines), offset, []*regexp.Regexp{}, 10, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, urlCache, 0, 0)
+	results, _ := rule.CheckExternalLinks(fileName, preprocess.Scan(lines), offset, []*regexp.Regexp{}, 10, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, urlCache, 0, 0, ts.Client())
 
 	// Should still get error because URL returns 404
 	if len(results) != 1 {
@@ -680,7 +697,7 @@ See (https://example.com/page) for details.
 func TestCheckExternalLinks_GETFallback(t *testing.T) {
 	// Server that closes HEAD connections to force a transport error,
 	// then responds 200 to GET — exercises the HEAD→GET fallback in performCheck.
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodHead {
 			hj, ok := w.(http.Hijacker)
 			if !ok {
@@ -693,11 +710,10 @@ func TestCheckExternalLinks_GETFallback(t *testing.T) {
 		}
 		w.WriteHeader(http.StatusOK)
 	}))
-	defer ts.Close()
 
-	markdown := fmt.Sprintf("[link](%s/page)\n", ts.URL)
+	markdown := "[link](https://example.com/page)\n"
 	lines, offset := toLines(markdown)
-	results, count := rule.CheckExternalLinks("mock.md", preprocess.Scan(lines), offset, []*regexp.Regexp{}, 10, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0)
+	results, count := rule.CheckExternalLinks("mock.md", preprocess.Scan(lines), offset, []*regexp.Regexp{}, 10, 10, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0, ts.Client())
 
 	if len(results) != 0 {
 		t.Errorf("expected no errors (GET fallback should succeed), got: %v", results)
@@ -708,18 +724,17 @@ func TestCheckExternalLinks_GETFallback(t *testing.T) {
 }
 
 func TestCheckExternalLinks_GETFallback_On405(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodHead {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
 		w.WriteHeader(http.StatusOK)
 	}))
-	defer ts.Close()
 
-	markdown := fmt.Sprintf("[link](%s/page)\n", ts.URL)
+	markdown := "[link](https://example.com/page)\n"
 	lines, offset := toLines(markdown)
-	results, count := rule.CheckExternalLinks("mock.md", preprocess.Scan(lines), offset, []*regexp.Regexp{}, 10, 0, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0)
+	results, count := rule.CheckExternalLinks("mock.md", preprocess.Scan(lines), offset, []*regexp.Regexp{}, 10, 0, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0, ts.Client())
 
 	if len(results) != 0 {
 		t.Errorf("expected no errors (GET fallback on 405 should succeed), got: %v", results)
@@ -730,18 +745,17 @@ func TestCheckExternalLinks_GETFallback_On405(t *testing.T) {
 }
 
 func TestCheckExternalLinks_GETFallback_On403(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodHead {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
 		w.WriteHeader(http.StatusOK)
 	}))
-	defer ts.Close()
 
-	markdown := fmt.Sprintf("[link](%s/page)\n", ts.URL)
+	markdown := "[link](https://example.com/page)\n"
 	lines, offset := toLines(markdown)
-	results, count := rule.CheckExternalLinks("mock.md", preprocess.Scan(lines), offset, []*regexp.Regexp{}, 10, 0, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0)
+	results, count := rule.CheckExternalLinks("mock.md", preprocess.Scan(lines), offset, []*regexp.Regexp{}, 10, 0, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0, ts.Client())
 
 	if len(results) != 0 {
 		t.Errorf("expected no errors (GET fallback on 403 should succeed), got: %v", results)
@@ -754,17 +768,16 @@ func TestCheckExternalLinks_GETFallback_On403(t *testing.T) {
 func TestCheckExternalLinks_NoGETFallback_On404(t *testing.T) {
 	var mu sync.Mutex
 	var methods []string
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		methods = append(methods, r.Method)
 		mu.Unlock()
 		w.WriteHeader(http.StatusNotFound)
 	}))
-	defer ts.Close()
 
-	markdown := fmt.Sprintf("[link](%s/page)\n", ts.URL)
+	markdown := "[link](https://example.com/page)\n"
 	lines, offset := toLines(markdown)
-	results, _ := rule.CheckExternalLinks("mock.md", preprocess.Scan(lines), offset, []*regexp.Regexp{}, 10, 0, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0)
+	results, _ := rule.CheckExternalLinks("mock.md", preprocess.Scan(lines), offset, []*regexp.Regexp{}, 10, 0, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0, ts.Client())
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -777,14 +790,13 @@ func TestCheckExternalLinks_NoGETFallback_On404(t *testing.T) {
 }
 
 func TestCheckExternalLinks_429NotFlagged(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusTooManyRequests)
 	}))
-	defer ts.Close()
 
-	markdown := fmt.Sprintf("[rate-limited](%s/429)", ts.URL)
+	markdown := "[rate-limited](https://example.com/429)"
 	lines, offset := toLines(markdown)
-	results, _ := rule.CheckExternalLinks("test.md", preprocess.Scan(lines), offset, []*regexp.Regexp{}, 10, 0, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0)
+	results, _ := rule.CheckExternalLinks("test.md", preprocess.Scan(lines), offset, []*regexp.Regexp{}, 10, 0, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0, ts.Client())
 
 	if len(results) != 0 {
 		t.Errorf("expected no violations for 429 (rate limiting), got %d: %v", len(results), results)
@@ -792,7 +804,7 @@ func TestCheckExternalLinks_429NotFlagged(t *testing.T) {
 }
 
 func TestCheckExternalLinks_AllowedStatuses(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/403":
 			w.WriteHeader(http.StatusForbidden)
@@ -800,12 +812,11 @@ func TestCheckExternalLinks_AllowedStatuses(t *testing.T) {
 			w.WriteHeader(http.StatusInternalServerError)
 		}
 	}))
-	defer ts.Close()
 
 	// 403 is in allowedStatuses → no violation; 500 is not → violation
-	markdown := fmt.Sprintf("[forbidden](%s/403)\n[server-error](%s/500)", ts.URL, ts.URL)
+	markdown := "[forbidden](https://example.com/403)\n[server-error](https://example.com/500)"
 	lines, offset := toLines(markdown)
-	results, _ := rule.CheckExternalLinks("test.md", preprocess.Scan(lines), offset, []*regexp.Regexp{}, 10, 0, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, []int{403}, &sync.Map{}, 0, 0)
+	results, _ := rule.CheckExternalLinks("test.md", preprocess.Scan(lines), offset, []*regexp.Regexp{}, 10, 0, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, []int{403}, &sync.Map{}, 0, 0, ts.Client())
 
 	if len(results) != 1 {
 		t.Fatalf("expected 1 violation (500 only), got %d: %v", len(results), results)
@@ -820,7 +831,7 @@ func TestCheckExternalLinks_ConfigurableMaxConcurrency(t *testing.T) {
 	concurrent := 0
 	maxSeen := 0
 
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		concurrent++
 		if concurrent > maxSeen {
@@ -833,15 +844,14 @@ func TestCheckExternalLinks_ConfigurableMaxConcurrency(t *testing.T) {
 		mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 	}))
-	defer ts.Close()
 
 	var links []string
 	for i := range 10 {
-		links = append(links, fmt.Sprintf("[L%d](%s/%d)", i, ts.URL, i))
+		links = append(links, fmt.Sprintf("[L%d](https://example.com/%d)", i, i))
 	}
 	lines, offset := toLines(strings.Join(links, "\n"))
 
-	_, _ = rule.CheckExternalLinks("heavy.md", preprocess.Scan(lines), offset, []*regexp.Regexp{}, 5, 0, 2, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0)
+	_, _ = rule.CheckExternalLinks("heavy.md", preprocess.Scan(lines), offset, []*regexp.Regexp{}, 5, 0, 2, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0, ts.Client())
 
 	if maxSeen > 2 {
 		t.Errorf("expected max concurrency of 2, but saw %d concurrent requests", maxSeen)
@@ -850,16 +860,15 @@ func TestCheckExternalLinks_ConfigurableMaxConcurrency(t *testing.T) {
 
 func TestCheckExternalLinks_ConfigurableMaxRetries(t *testing.T) {
 	requestCount := 0
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestCount++
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
-	defer ts.Close()
 
-	markdown := fmt.Sprintf("[retry-link](%s/retry)", ts.URL)
+	markdown := "[retry-link](https://example.com/retry)"
 	lines, offset := toLines(markdown)
 
-	_, _ = rule.CheckExternalLinks("retry.md", preprocess.Scan(lines), offset, []*regexp.Regexp{}, 5, 0, rule.DefaultMaxConcurrency, 0, nil, &sync.Map{}, 0, 0)
+	_, _ = rule.CheckExternalLinks("retry.md", preprocess.Scan(lines), offset, []*regexp.Regexp{}, 5, 0, rule.DefaultMaxConcurrency, 0, nil, &sync.Map{}, 0, 0, ts.Client())
 
 	if requestCount != 1 {
 		t.Errorf("maxRetries=0: expected 1 request, got %d", requestCount)
@@ -868,15 +877,14 @@ func TestCheckExternalLinks_ConfigurableMaxRetries(t *testing.T) {
 
 func TestPerformCheck_UserAgentHeader(t *testing.T) {
 	var gotUA string
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotUA = r.Header.Get("User-Agent")
 		w.WriteHeader(http.StatusOK)
 	}))
-	defer ts.Close()
 
-	markdown := fmt.Sprintf("[link](%s/page)", ts.URL)
+	markdown := "[link](https://example.com/page)"
 	lines, offset := toLines(markdown)
-	_, _ = rule.CheckExternalLinks("test.md", preprocess.Scan(lines), offset, []*regexp.Regexp{}, 10, 0, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0)
+	_, _ = rule.CheckExternalLinks("test.md", preprocess.Scan(lines), offset, []*regexp.Regexp{}, 10, 0, rule.DefaultMaxConcurrency, rule.DefaultMaxRetries, nil, &sync.Map{}, 0, 0, ts.Client())
 
 	if !strings.Contains(gotUA, "gomarklint") {
 		t.Errorf("expected User-Agent to contain 'gomarklint', got %q", gotUA)
@@ -888,7 +896,7 @@ func TestCheckExternalLinks_PerHostConcurrencyLimit(t *testing.T) {
 	concurrent := 0
 	maxSeen := 0
 
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		concurrent++
 		if concurrent > maxSeen {
@@ -901,16 +909,15 @@ func TestCheckExternalLinks_PerHostConcurrencyLimit(t *testing.T) {
 		mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 	}))
-	defer ts.Close()
 
 	var links []string
 	for i := range 8 {
-		links = append(links, fmt.Sprintf("[L%d](%s/%d)", i, ts.URL, i))
+		links = append(links, fmt.Sprintf("[L%d](https://example.com/%d)", i, i))
 	}
 	lines, offset := toLines(strings.Join(links, "\n"))
 
 	// global concurrency=8, per-host=2 → max simultaneous to same host should be ≤ 2
-	_, _ = rule.CheckExternalLinks("heavy.md", preprocess.Scan(lines), offset, []*regexp.Regexp{}, 5, 0, 8, rule.DefaultMaxRetries, nil, &sync.Map{}, 2, 0)
+	_, _ = rule.CheckExternalLinks("heavy.md", preprocess.Scan(lines), offset, []*regexp.Regexp{}, 5, 0, 8, rule.DefaultMaxRetries, nil, &sync.Map{}, 2, 0, ts.Client())
 
 	if maxSeen > 2 {
 		t.Errorf("expected per-host concurrency ≤ 2, but saw %d concurrent requests", maxSeen)
@@ -921,23 +928,22 @@ func TestCheckExternalLinks_PerHostIntervalMs(t *testing.T) {
 	var mu sync.Mutex
 	var requestTimes []time.Time
 
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		requestTimes = append(requestTimes, time.Now())
 		mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 	}))
-	defer ts.Close()
 
 	var links []string
 	for i := range 3 {
-		links = append(links, fmt.Sprintf("[L%d](%s/%d)", i, ts.URL, i))
+		links = append(links, fmt.Sprintf("[L%d](http://example.com/%d)", i, i))
 	}
 	lines, offset := toLines(strings.Join(links, "\n"))
 
 	intervalMs := 1000
 	// perHostConcurrency=1 to serialize requests; interval=1000ms (minimum valid value)
-	_, _ = rule.CheckExternalLinks("interval.md", preprocess.Scan(lines), offset, []*regexp.Regexp{}, 5, 0, 10, rule.DefaultMaxRetries, nil, &sync.Map{}, 1, intervalMs)
+	_, _ = rule.CheckExternalLinks("interval.md", preprocess.Scan(lines), offset, []*regexp.Regexp{}, 5, 0, 10, rule.DefaultMaxRetries, nil, &sync.Map{}, 1, intervalMs, ts.Client())
 
 	mu.Lock()
 	times := requestTimes
